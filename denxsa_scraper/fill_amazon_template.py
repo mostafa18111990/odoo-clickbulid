@@ -227,13 +227,13 @@ def main(src, dst):
         put(r, "fulfillment_availability#1.quantity", int(s["quantity"]))
         put(r, "purchasable_offer[audience=ALL]#1.our_price#1.schedule#1.value_with_tax", price)
         # الامتثال
+        put(r, "country_of_origin#1.value", "China")
         put(r, "batteries_required#1.value", d["batt"][0])
         put(r, "batteries_included#1.value", d["batt"][1])
         if d.get("dg"):
             put(r, "supplier_declared_dg_hz_regulation#1.value", d["dg"])
         else:
             flags.append("بطارية: أكمل نوع البطارية وبيانات الليثيوم وDangerous Goods")
-        flags.append("Country of Origin فارغ (إلزامي)")
         notes.append((sku, d["name"], price, "; ".join(flags)))
         r += 1
 
