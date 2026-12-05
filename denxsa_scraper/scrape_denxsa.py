@@ -375,7 +375,17 @@ def to_amazon_row(p, title_en, qty):
     return row
 
 
+def dedupe_skus(rows):
+    """أمازون يرفض SKU مكرراً: المكرر يأخذ رقم المنتج في سلة."""
+    seen = set()
+    for r in rows:
+        if r["item_sku"] in seen:
+            r["item_sku"] = "DENX-" + re.search(r"/p(\d+)", r["product_url"]).group(1)
+        seen.add(r["item_sku"])
+
+
 def save(rows, stem):
+    dedupe_skus(rows)
     cols = AMAZON_COLUMNS + EXTRA_COLUMNS
     with open(f"{stem}.csv", "w", newline="", encoding="utf-8-sig") as fh:
         w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
