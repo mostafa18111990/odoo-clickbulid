@@ -129,6 +129,39 @@ def urls_from_listing(f, max_pages=200):
     return found
 
 
+def ucp_catalog(f):
+    """قراءة الكتالوج عبر واجهة search_catalog التي يوفرها المتجر نفسه للأدوات الآلية."""
+    items, cursor = {}, None
+    while True:
+        cat = {"pagination": {"limit": 50}}
+        if cursor:
+            cat["pagination"]["cursor"] = cursor
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "search_catalog",
+            "arguments": {"catalog": cat, "meta": {"ucp-agent": {"profile": "https://example.com/p"}}}}}
+        data = None
+        for attempt in range(3):
+            try:
+                time.sleep(random.uniform(*f.delay))
+                r = f.s.post(f"{BASE}/_app/ucp/mcp", json=body, timeout=60,
+                             headers={"UCP-Agent": 'profile="https://example.com/p"'})
+                r.raise_for_status()
+                data = r.json()["result"]["structuredContent"]
+                break
+            except Exception as e:  # noqa
+                print(f"  [!] UCP محاولة {attempt + 1}: {e}", file=sys.stderr)
+                time.sleep(3 * (attempt + 1))
+        if not data:
+            break
+        for p in data.get("products", []):
+            items[p["id"]] = p
+        print(f"  UCP: {len(items)} منتج حتى الآن")
+        cursor = data.get("next_cursor")
+        if not cursor or not data.get("products"):
+            break
+    return items
+
+
 def discover(f):
     urls = urls_from_sitemap(f, f"{BASE}/sitemap.xml")
     if not urls:
@@ -178,11 +211,11 @@ def clean_image_url(u):
         return ""
     u = urljoin(BASE, u.strip())
     u = u.split("?")[0]
-    u = re.sub(r"/(?:\d+x\d+|w_\d+|resize)/", "/", u)
+    u = re.sub(r"-\d{3,4}x\d{3,4}-", "-1000x1000-", u)
     return u
 
 
-def parse_product(text, url):
+def parse_product(text, url, extra_images=None, fallback_desc=""):
     soup = BeautifulSoup(text, "html.parser")
     p = {"product_url": url}
     product = next((d for d in jsonld_objects(soup)
@@ -204,6 +237,9 @@ def parse_product(text, url):
     raw_desc = desc_html or product.get("description") or \
         (soup.find("meta", property="og:description") or {}).get("content", "")
     p["product_description"] = clean(raw_desc)
+    if fallback_desc and (not p["product_description"] or "علامة تجارية متخصصة" in p["product_description"][:80]):
+        p["product_description"] = clean(fallback_desc)
+        desc_html = ""
     bullets = []
     src_html = desc_html or html.unescape(str(raw_desc))
     bullets = [clean(li.get_text()) for li in BeautifulSoup(src_html, "html.parser").find_all("li")]
@@ -216,7 +252,12 @@ def parse_product(text, url):
     if not sku:
         el = soup.select_one(".product-sku, [class*='sku']")
         sku = clean(el.get_text()).split(":")[-1] if el else ""
-    if not sku:
+    if not sku or sku.isdigit():
+        m = re.search(r"(?:الموديل|الطراز|Model)\s*[:：]?\s*(?:DEN[XV]\s*)?([A-Za-z]{1,4}-?\d{3,6}[A-Za-z]?)",
+                      p["product_description"], re.I) or re.search(r"\b(DX-?\d{3,6})\b", p["item_name_ar"], re.I)
+        if m:
+            sku = m.group(1).upper()
+    if not sku or str(sku).isdigit():
         m = re.search(r"/p(\d+)", url)
         sku = f"DENX-{m.group(1)}" if m else ""
     p["item_sku"] = clean(sku)[:40]
@@ -273,10 +314,16 @@ def parse_product(text, url):
                               "[class*='gallery'] img, .swiper-slide img"):
             imgs.append(im.get("data-src") or im.get("data-zoom") or im.get("src"))
     og = soup.find("meta", property="og:image")
-    if og:
+    if og and not imgs:
         imgs.insert(0, og.get("content"))
-    clean_imgs = [i for i in dict.fromkeys(clean_image_url(x) for x in imgs if x)
-                  if i.startswith("http") and "placeholder" not in i]
+    imgs += extra_images or []
+    seen_ids, clean_imgs = set(), []
+    for x in imgs:
+        i = clean_image_url(x)
+        key = re.sub(r"-\d+x\d+-", "-", i)
+        if i.startswith("http") and "placeholder" not in i and key not in seen_ids:
+            seen_ids.add(key)
+            clean_imgs.append(i)
     p["images"] = clean_imgs[:5]
     bad = [i for i in p["images"] if not IMG_EXT_RE.search(i)]
     p["image_warning"] = "رابط بدون امتداد jpg/png: " + "; ".join(bad) if bad else ""
@@ -358,6 +405,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--qty", type=int, default=10, help="الكمية للمنتجات المتوفرة")
     ap.add_argument("--translate", action="store_true")
+    ap.add_argument("--no-ucp", action="store_true", help="تجاهل واجهة الكتالوج واستخدم sitemap")
     ap.add_argument("--playwright", action="store_true")
     ap.add_argument("--out", default="denxsa_amazon")
     a = ap.parse_args()
@@ -365,7 +413,12 @@ def main():
     f = Fetcher(a.playwright)
     tr = make_translator(a.translate)
     try:
-        urls = discover(f)
+        ucp = {} if a.no_ucp else ucp_catalog(f)
+        if ucp:
+            urls = [p["url"] for p in ucp.values()]
+        else:
+            urls = discover(f)
+        ucp_by_url = {p["url"]: p for p in ucp.values()}
         if a.limit:
             urls = urls[:a.limit]
         print(f"[✓] تم العثور على {len(urls)} منتج")
@@ -377,7 +430,11 @@ def main():
                 failed.append(u)
                 continue
             try:
-                p = parse_product(text, u)
+                u_item = ucp_by_url.get(u, {})
+                p = parse_product(text, u, [m["url"] for m in u_item.get("media", []) if m.get("url")],
+                                  (u_item.get("description") or {}).get("plain", ""))
+                if not p["category"] and u_item.get("category"):
+                    p["category"] = clean(u_item["category"].get("name", ""))
                 if not p["item_name_ar"]:
                     raise ValueError("لا يوجد اسم")
                 rows.append(to_amazon_row(p, tr(p["item_name_ar"]), a.qty))
