@@ -45,7 +45,7 @@ AMAZON_COLUMNS = (
     + ["standard_price", "sale_price", "currency", "quantity"]
     + ["main_image_url"] + [f"other_image_url{i}" for i in range(1, 5)]
 )
-EXTRA_COLUMNS = ["item_name_ar", "item_name_en", "category", "subcategory",
+EXTRA_COLUMNS = ["description_status", "item_name_ar", "item_name_en", "category", "subcategory",
                  "product_url", "stock_status", "image_warning"]
 
 
@@ -359,7 +359,7 @@ def to_amazon_row(p, title_en, qty):
         "item_sku": p["item_sku"],
         "item_name": title,
         "brand_name": BRAND,
-        "product_description": p["product_description"][:2000],
+        "product_description": p["product_description"],
         "standard_price": p["standard_price"],
         "sale_price": p["sale_price"],
         "currency": "SAR",
@@ -372,7 +372,39 @@ def to_amazon_row(p, title_en, qty):
         row[f"other_image_url{i + 1}"] = p["images"][i + 1] if i + 1 < len(p["images"]) else ""
     row.update({k: p.get(k, "") for k in EXTRA_COLUMNS if k != "item_name_en"})
     row["item_name_en"] = title_en
-    return row
+    return fix_text(row)
+
+
+EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2190-\u21FF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200d]")
+GENERIC_DESC = "علامة تجارية متخصصة"
+
+
+def strip_symbols(t):
+    t = EMOJI_RE.sub("", t or "")
+    t = re.sub(r"[™®©]", "", t)
+    return re.sub(r"\s{2,}", " ", t).strip(" -–•*")
+
+
+def cut_at_sentence(t, limit):
+    if len(t) <= limit:
+        return t
+    t = t[:limit]
+    m = max(t.rfind(". "), t.rfind("؛ "), t.rfind("، "))
+    return (t[:m + 1] if m > limit * 0.6 else t.rsplit(" ", 1)[0]).strip()
+
+
+def fix_text(r):
+    """تنظيف نصوص الصف: إيموجي، وصف عام، قص عند نهاية جملة."""
+    desc = strip_symbols(r.get("product_description", ""))
+    generic = GENERIC_DESC in desc[:80] and len(desc) < 100
+    r["description_status"] = "MISSING - المتجر لا يوفر وصفاً، يجب كتابته يدوياً" if (generic or not desc) else "OK"
+    r["product_description"] = "" if generic else cut_at_sentence(desc, 2000)
+    for i in range(1, 6):
+        k = f"bullet_point{i}"
+        b = strip_symbols(r.get(k, ""))
+        r[k] = "" if (generic or GENERIC_DESC in b) else b
+    r["item_name"] = strip_symbols(r.get("item_name", ""))
+    return r
 
 
 def dedupe_skus(rows):
